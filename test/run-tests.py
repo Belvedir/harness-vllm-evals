@@ -61,5 +61,27 @@ with tempfile.TemporaryDirectory() as d:
         except SystemExit:
             check(name, True)
 
+check("the cause of a failure is found", run.error_in("(EngineCore pid=9) ERROR 12-20 [core.py:1330] torch.OutOfMemoryError: CUDA out of memory. Tried") == "OutOfMemoryError: CUDA out of memory. Tried")
+check("its echo is not", run.error_in("RuntimeError: Engine core initialization failed. See root cause above.") is None and run.error_in("INFO all good") is None)
+w = run.Watched([sys.executable, "-c", "print('ValueError: first'); print('RuntimeError: second'); raise SystemExit(3)"])
+check("the first error is the one reported", w.wait() == 3 and w.reason() == "ValueError: first")
+
+PAIRS = {"l.self_attn.q_proj": (8, 4), "l.linear_attn.in_proj_q": (2, 4), "l.linear_attn.in_proj_k": (2, 4), "l.linear_attn.in_proj_v": (4, 4)}
+ROWS = {"l.self_attn.q_proj.weight": 8, "l.linear_attn.in_proj_qkv.weight": 8}
+plan = run.merge_plan(PAIRS, ROWS)
+check("a plain layer lands on its own weight", plan["l.self_attn.q_proj.weight"] == [("l.self_attn.q_proj", 0)])
+check("q, k and v land one under the other", dict(plan["l.linear_attn.in_proj_qkv.weight"]) == {"l.linear_attn.in_proj_q": 0, "l.linear_attn.in_proj_k": 2, "l.linear_attn.in_proj_v": 4})
+for name, pairs, rows in (
+    ("a layer the model doesn't have is refused", {"l.mlp.magic": (8, 4)}, ROWS),
+    ("the wrong size is refused", {"l.self_attn.q_proj": (4, 4)}, ROWS),
+    ("q without k and v is refused", {"l.linear_attn.in_proj_q": (2, 4)}, ROWS),
+    ("q, k and v of the wrong size are refused", PAIRS, {**ROWS, "l.linear_attn.in_proj_qkv.weight": 9}),
+):
+    try:
+        run.merge_plan(pairs, rows)
+        check(name, False)
+    except ValueError:
+        check(name, True)
+
 print("all tests passed" if not failed else f"{failed} failed")
 sys.exit(bool(failed))

@@ -10,7 +10,9 @@ Belvedir's driver for two evaluations of a chat model:
 The model is either a hosted one (`MODEL_API_BASE`) or one served here with
 vLLM: a Hugging Face id with `MODEL_API_BASE` blank, or a fine-tune, given as
 its base model plus `ADAPTER_URL`, a zip of a PEFT LoRA adapter. Serving needs
-a GPU; 24 GB holds models up to about 9B.
+a GPU; 24 GB holds models up to about 9B. An adapter vLLM can't apply by itself
+(Qwen 3.5 and later, whose linear attention is trained too) is merged into the
+model's weights first.
 
 | Env | Meaning |
 |---|---|

@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -38,7 +39,12 @@ from pathlib import Path
 OPENROUTER = "https://openrouter.ai/api/v1"
 PORT = 8123
 SERVED = "model-under-test"
-MAX_LEN = 8192
+# What leaves a 9B model room to run on a 24 GB GPU: no graph capture, nearly
+# all of the memory, and no vision half (these are text questions).
+MAX_LEN = 4096
+GPU_SHARE = 0.95
+# Adapters vLLM can apply by itself. Anything else is merged into the model.
+VLLM_LORA = {"q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "gate_proj", "up_proj", "down_proj", "gate_up_proj"}
 # The version the Belvedir playground serves with.
 VLLM = "vllm==0.26.0"
 # Both score an answer the model writes, so they work on a hosted chat model.
@@ -82,6 +88,45 @@ def limit(default: int) -> int:
     if not raw.isdigit() or int(raw) < 1:
         fail(f"LIMIT must be a whole number above 0, got {raw!r}")
     return int(raw)
+
+
+class Watched:
+    """A child process whose output is passed on and whose errors are kept: a
+    run page shows the end of the log, and vLLM buries the reason it failed
+    under a hundred lines of traceback."""
+
+    def __init__(self, cmd: list[str]) -> None:
+        self.errors: list[str] = []
+        self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self) -> None:
+        assert self.process.stdout
+        for line in self.process.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            found = error_in(line)
+            if found and found not in self.errors:
+                self.errors = [*self.errors[-19:], found]
+
+    def wait(self) -> int:
+        code = self.process.wait()
+        self.reader.join(timeout=10)
+        return code
+
+    def reason(self) -> str:
+        self.reader.join(timeout=10)
+        return self.errors[0] if self.errors else "it gave no reason"
+
+
+def error_in(line: str) -> str | None:
+    """The message of a Python error, if this line of output is one."""
+    found = re.search(r"\b((?:[\w.]+\.)?\w*(?:Error|Exception)): (.+)", line)
+    # What the parent process says when a child already said why.
+    if not found or "See root cause above" in line:
+        return None
+    return f"{found[1].rsplit('.', 1)[-1]}: {found[2].strip()}"[:300]
 
 
 # --- the model -----------------------------------------------------------------
@@ -128,28 +173,127 @@ def lora_rank(adapter: Path) -> int:
     return next((s for s in (8, 16, 32, 64, 128, 256, 320, 512) if s >= r), 512)
 
 
-def serve(model: str, adapter: Path | None) -> subprocess.Popen:
+def merge_plan(pairs: dict[str, tuple[int, int]], rows: dict[str, int]) -> dict[str, list[tuple[str, int]]]:
+    """Which weight each adapter pair lands in, and from which row.
+
+    `pairs` is module -> (rows of lora_B, columns of lora_A) and `rows` is
+    weight -> rows, over the model's files. Qwen 3.5 and later store the
+    queries, keys and values of linear attention as ONE weight, in that order,
+    while the fleet trains an adapter for each, so those land one under the
+    other. Every pair must land somewhere: a fine-tune applied in part would
+    score a model nobody trained.
+    """
+    plan: dict[str, list[tuple[str, int]]] = {}
+    for module, (height, _) in pairs.items():
+        weight = f"{module}.weight"
+        if weight in rows:
+            if rows[weight] != height:
+                raise ValueError(f"{module}: the adapter has {height} rows and the model {rows[weight]}")
+            plan.setdefault(weight, []).append((module, 0))
+            continue
+        stem, _, part = module.rpartition(".in_proj_")
+        fused = f"{stem}.in_proj_qkv.weight"
+        parts = [f"{stem}.in_proj_{p}" for p in "qkv"]
+        if part not in ("q", "k", "v") or fused not in rows or any(p not in pairs for p in parts):
+            raise ValueError(f"{module} is not in this model")
+        heights = [pairs[p][0] for p in parts]
+        if sum(heights) != rows[fused]:
+            raise ValueError(f"{stem}: q, k and v have {sum(heights)} rows and the model {rows[fused]}")
+        plan.setdefault(fused, []).append((module, sum(heights[: "qkv".index(part)])))
+    return plan
+
+
+def merge(model: str, adapter: Path, out: Path) -> Path:
+    """A copy of `model` with the adapter added to its weights."""
+    import torch
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    log("merging the adapter into the model")
+    base = Path(snapshot_download(model, allow_patterns=["*.safetensors", "*.json", "*.txt", "*.jinja", "*.model"]))
+    config = json.loads((adapter / "adapter_config.json").read_text())
+    if config.get("rank_pattern") or config.get("alpha_pattern") or config.get("use_dora"):
+        fail("this adapter sets its size per layer, which this driver can't merge")
+    r = config["r"]
+    scale = config["lora_alpha"] / (r**0.5 if config.get("use_rslora") else r)
+    tensors = load_file(adapter / "adapter_model.safetensors")
+    prefix, a_end, b_end = "base_model.model.", ".lora_A.weight", ".lora_B.weight"
+    modules = {k.removeprefix(prefix).removesuffix(a_end) for k in tensors if k.endswith(a_end)}
+    if len(modules) * 2 != len(tensors):
+        fail("the adapter has weights that are not LoRA pairs")
+    lora = {m: (tensors[prefix + m + a_end], tensors[prefix + m + b_end]) for m in modules}
+    files, rows = {}, {}
+    for shard in sorted(base.glob("*.safetensors")):
+        with safe_open(shard, "pt") as f:
+            for name in f.keys():
+                files[name], rows[name] = shard, f.get_slice(name).get_shape()[0] if f.get_slice(name).get_shape() else 0
+    plan = merge_plan({m: (b.shape[0], a.shape[1]) for m, (a, b) in lora.items()}, rows)
+    out.mkdir(parents=True, exist_ok=True)
+    changed = {files[w] for w in plan}
+    for item in base.iterdir():
+        if item not in changed:
+            (out / item.name).symlink_to(item.resolve())
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    for shard in changed:
+        weights = load_file(shard)
+        for name in [w for w in plan if files[w] == shard]:
+            kept = weights[name]
+            full = kept.to(device, torch.float32)
+            for module, start in plan[name]:
+                a, b = (t.to(device, torch.float32) for t in lora[module])
+                full[start : start + b.shape[0]] += scale * (b @ a)
+            weights[name] = full.to(kept.dtype).cpu().contiguous()
+        save_file(weights, out / shard.name, metadata={"format": "pt"})
+    log(f"merged {len(modules)} adapter layers into {len(plan)} weights")
+    torch.cuda.empty_cache()
+    return out
+
+
+def prepare(model: str) -> tuple[str, Path | None]:
+    """What vLLM should load: the model, and an adapter it can apply itself."""
+    adapter = prepare_served(model)
+    if adapter:
+        targets = set(json.loads((adapter / "adapter_config.json").read_text()).get("target_modules") or [])
+        if not targets or targets - VLLM_LORA:
+            try:
+                return str(merge(model, adapter, Path("merged"))), None
+            except ValueError as e:
+                fail(f"this fine-tune doesn't fit its base model: {e}")
+    return model, adapter
+
+
+def has_vision(model: str) -> bool:
+    from huggingface_hub import hf_hub_download
+
+    path = Path(model) / "config.json"
+    return "vision_config" in json.loads((path if path.is_file() else Path(hf_hub_download(model, "config.json"))).read_text())
+
+
+def serve(model: str, adapter: Path | None) -> Watched:
     cmd = [
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
         "--model", model, "--port", str(PORT), "--host", "127.0.0.1",
-        "--max-model-len", str(MAX_LEN), "--gpu-memory-utilization", "0.9",
+        "--max-model-len", str(MAX_LEN), "--gpu-memory-utilization", str(GPU_SHARE), "--enforce-eager",
     ]
+    if has_vision(model):
+        cmd += ["--language-model-only"]
     if adapter:
         cmd += ["--enable-lora", "--max-lora-rank", str(lora_rank(adapter)), "--lora-modules", f"{SERVED}={adapter}"]
     else:
         cmd += ["--served-model-name", SERVED]
-    server = subprocess.Popen(cmd)
+    server = Watched(cmd)
     started = time.time()
     while time.time() - started < 1500:
-        if server.poll() is not None:
-            fail("vLLM could not start this model; the reason is above. A 24 GB GPU holds models up to about 9B.")
+        if server.process.poll() is not None:
+            fail(f"vLLM could not start this model: {server.reason()} (a 24 GB GPU holds models up to about 9B)")
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5)
             log(f"model ready after {time.time() - started:.0f}s")
             return server
         except (urllib.error.URLError, OSError):
             time.sleep(5)
-    server.kill()
+    server.process.kill()
     fail("vLLM took more than 25 minutes to load this model")
     raise AssertionError
 
@@ -200,14 +344,20 @@ def lm_eval(model: str, base: str, key: str) -> dict:
                 f"model={model},base_url={base.rstrip('/')}/chat/completions,num_concurrent=16,max_retries=6,tokenized_requests=False",
                 "--gen_kwargs", "max_gen_toks=4096"]
     else:
-        adapter = prepare_served(model)
-        args = f"pretrained={model},max_model_len={MAX_LEN},gpu_memory_utilization=0.85,dtype=auto,enable_thinking=False"
+        model, adapter = prepare(model)
+        args = f"pretrained={model},max_model_len={MAX_LEN},gpu_memory_utilization={GPU_SHARE},dtype=auto,enforce_eager=True,enable_thinking=False"
+        if has_vision(model):
+            args += ",language_model_only=True"
         if adapter:
             args += f",lora_local_path={adapter},enable_lora=True,max_lora_rank={lora_rank(adapter)}"
-        cmd += ["--model", "vllm", "--model_args", args, "--batch_size", "auto"]
+        # lm-eval stops an answer at 256 tokens unless told otherwise, which
+        # cuts worked answers short and scores them wrong.
+        cmd += ["--model", "vllm", "--model_args", args, "--batch_size", "auto",
+                "--gen_kwargs", f"max_gen_toks={MAX_LEN // 2}"]
     log(f"lm-eval: {', '.join(tasks)}")
-    if subprocess.run(cmd).returncode:
-        fail("lm-eval stopped with an error; the reason is above")
+    run = Watched(cmd)
+    if run.wait():
+        fail(f"lm-eval stopped with an error: {run.reason()}")
     files = sorted(Path("lm_eval_out").rglob("results_*.json"), key=lambda p: p.stat().st_mtime)
     if not files:
         fail("lm-eval wrote no results")
@@ -263,7 +413,7 @@ def mt_bench(model: str, base: str, key: str) -> dict:
     references = {r["question_id"]: r["choices"][0]["turns"] for r in jsonl(f"{FASTCHAT}/mt_bench/reference_answer/gpt-4.jsonl")}
     server, extra = None, {}
     if not base:
-        server = serve(model, prepare_served(model))
+        server = serve(*prepare(model))
         base, key, model = f"http://127.0.0.1:{PORT}/v1", "", SERVED
         extra = {"chat_template_kwargs": {"enable_thinking": False}}
 
@@ -274,7 +424,7 @@ def mt_bench(model: str, base: str, key: str) -> dict:
             answers: list[str] = []
             for turn in q["turns"]:
                 messages.append({"role": "user", "content": turn})
-                text = chat(base, key, {"model": model, "messages": messages, "max_tokens": 4096,
+                text = chat(base, key, {"model": model, "messages": messages, "max_tokens": 1024 if extra else 4096,
                                         "temperature": TEMPERATURES.get(q["category"], 0.0), **extra})
                 text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
                 answers.append(text)
@@ -307,7 +457,7 @@ def mt_bench(model: str, base: str, key: str) -> dict:
             rows = list(pool.map(one, questions))
     finally:
         if server:
-            server.terminate()
+            server.process.terminate()
     scored = [r for r in rows if r["score"] is not None]
     errored = len(rows) - len(scored)
     if not scored or errored / len(rows) > 0.3:
